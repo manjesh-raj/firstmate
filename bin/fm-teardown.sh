@@ -65,7 +65,10 @@
 # cherry, and merge-tree containment each fail to prove content landed without also
 # accepting unlanded edits to the same paths. Teardown still accepts a merged PR
 # whose head contains the current local work (ancestor or whitespace-exact patch ids),
-# or a clean content-in-default tree match. Anything else refuses.
+# or a clean content-in-default tree match. Patch matching considers at most
+# 500 non-merge PR commits: those not on the target branch, or first-parent
+# commits once the PR head is reachable from it.
+# Above that limit the content check must succeed or teardown refuses.
 # The PR itself is resolved from the task's recorded pr= when present, or - when
 # no pr= was ever recorded (e.g. a yolo-authorized merge on a repo with no PR CI,
 # where the usual "checks green" fm-pr-check.sh trigger never fires) - by looking
@@ -1710,10 +1713,26 @@ patch_id_for_commit() {
 
 unpushed_patches_are_in_pr_head() {
   local pr_head=$1 current base pr_patch_ids commit patch_id unpushed
+  local name ref candidates limit=500
   current=$(git -C "$WT" rev-parse --verify HEAD 2>/dev/null) || return 1
   base=$(git -C "$WT" merge-base "$current" "$pr_head" 2>/dev/null) || return 1
+  # Avoid fetching blobs for merged-in history while holding the worktree
+  # lock. Beyond the cap defer to the existing content proof or refusal.
+  set -- "$base..$pr_head"
+  name=${BASE_BRANCH:-}
+  [ -n "$name" ] || name=$(default_branch) || name=
+  if [ -n "$name" ] && ref=$(git -C "$WT" rev-parse --quiet --verify "refs/remotes/origin/$name^{commit}"); then
+    if git -C "$WT" merge-base --is-ancestor "$pr_head" "$ref" 2>/dev/null; then
+      set -- --first-parent "$@"
+    else
+      set -- "$@" "^$ref"
+    fi
+  fi
+  candidates=$(git -C "$WT" log --no-merges --max-count=$((limit + 1)) --format=%H "$@" -- 2>/dev/null) || return 1
+  [ -n "$candidates" ] || return 1
+  [ "$(printf '%s\n' "$candidates" | wc -l)" -le "$limit" ] || return 1
   pr_patch_ids=$(
-    git -C "$WT" log --format=%H "$base..$pr_head" -- 2>/dev/null \
+    printf '%s\n' "$candidates" \
       | while IFS= read -r commit; do
           patch_id_for_commit "$commit"
         done \
@@ -4149,6 +4168,17 @@ if [ "$KIND" = ship ] && teardown_owns_worktree && [ -e "$CONFIG/pipeline-spend"
     || echo "warning: could not record $ID's no-mistakes pipeline spend; cleanup continues" >&2
 fi
 
+# Deliver the final outcome before the copy goes back to the pool: a refusal
+# retains every record, and a retained record must not name a slot the pool can
+# already lease to another task, which a rerun would then reset.
+if [ "$KIND" != secondmate ]; then
+  if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
+      "$SCRIPT_DIR/fm-inactive-reconcile.sh" report "$ID"; then
+    echo "error: $ID's final outcome has not reached the parent channel; retaining every durable task record so a rerun can retry the delivery" >&2
+    exit 1
+  fi
+fi
+
 # Fix 3 (see script header): sweep remote job workers abandoned by an already
 # pruned code root. Best effort - a sweep failure never blocks this teardown.
 "$SCRIPT_DIR/fm-remote-job-reap-orphans.sh" >&2 || true
@@ -4253,13 +4283,6 @@ elif [ "$BACKEND" != orca ] && [ "$BACKEND" != t3code ] && [ "$BACKEND" != herdr
   fi
   fm_backend_kill "$BACKEND" "$T" "$(meta_value "$META" zellij_tab_id)" "fm-$ID" \
     || endpoint_close_refusal "$ID" "$BACKEND" "$T" 1 || exit 1
-fi
-if [ "$KIND" != secondmate ]; then
-  if ! FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" FM_DATA_OVERRIDE="$DATA" \
-      "$SCRIPT_DIR/fm-inactive-reconcile.sh" report "$ID"; then
-    echo "error: $ID's final outcome has not reached the parent channel; retaining every durable task record so a rerun can retry the delivery" >&2
-    exit 1
-  fi
 fi
 teardown_export_records "$STATE" "$ID" || exit 1
 if [ "$KIND" = secondmate ]; then
